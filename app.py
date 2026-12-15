@@ -313,10 +313,31 @@ def osm_businesses(tag, bbox):
     return out
 
 
-def google_businesses(query, api_key, max_pages=3):
+def tiles(bbox, n):
+    """Split a bounding box (south, north, west, east) into an n x n grid."""
+    s, nn, w, e = bbox
+    out = []
+    for i in range(n):
+        for j in range(n):
+            out.append((
+                s + (nn - s) * i / n, s + (nn - s) * (i + 1) / n,
+                w + (e - w) * j / n, w + (e - w) * (j + 1) / n,
+            ))
+    return out
+
+
+def google_businesses(query, api_key, rect=None, max_pages=3, counter=None, cap=None):
     out, token = [], None
     for _ in range(max_pages):
+        if counter is not None and cap is not None and counter["n"] >= cap:
+            break
         body = {"textQuery": query, "pageSize": 20}
+        if rect:
+            s, n, w, e = rect
+            body["locationRestriction"] = {"rectangle": {
+                "low": {"latitude": s, "longitude": w},
+                "high": {"latitude": n, "longitude": e},
+            }}
         if token:
             body["pageToken"] = token
         r = requests.post(
@@ -332,6 +353,8 @@ def google_businesses(query, api_key, max_pages=3):
             },
             timeout=30,
         )
+        if counter is not None:
+            counter["n"] += 1
         if r.status_code != 200:
             raise RuntimeError(f"Google Places error {r.status_code}: {r.text[:200]}")
         data = r.json()
@@ -463,12 +486,12 @@ def scan_site(website, delay, respect_robots, gmail_only):
                 if urllib.parse.urlparse(full).netloc == host and full not in candidates and full != url:
                     candidates.append(full)
     base = f"{urllib.parse.urlparse(url).scheme}://{host}"
-    if len(candidates) < 3:
+    if len(candidates) < 4:
         for pth in FALLBACK_PATHS:
             if base + pth not in candidates:
                 candidates.append(base + pth)
 
-    for page in candidates[:5]:
+    for page in candidates[:7]:
         time.sleep(delay)
         h = get_page(page, respect_robots)
         if h:
@@ -501,6 +524,13 @@ st.set_page_config(page_title="Shop Contact Finder", layout="wide")
 st.title("Shop Contact Finder")
 st.caption("Hybrid search (OpenStreetMap + Google Places) that collects publicly listed business emails, focused on Gmail.")
 
+S = st.session_state
+S.setdefault("rows", [])
+S.setdefault("seen", set())          # businesses already scanned (persists across runs)
+S.setdefault("emails_seen", set())   # unique emails collected (persists across runs)
+S.setdefault("scanned", 0)
+S.setdefault("g_calls", 0)
+
 with st.sidebar:
     st.header("Settings")
     use_osm = st.checkbox("Use OpenStreetMap (free)", value=True)
@@ -510,12 +540,27 @@ with st.sidebar:
         api_key = get_secret("GOOGLE_API_KEY")
         if not api_key:
             api_key = st.text_input("Google API key", type="password")
-    gmail_only = st.checkbox("Gmail addresses only", value=True)
+    gmail_only = st.checkbox(
+        "Gmail addresses only", value=True,
+        help="Untick to collect every email found. Typically only 10-20% of business sites publish a Gmail address.",
+    )
+    target = st.number_input("Target number of emails (stops when reached)", 10, 5000, 300, step=50)
+    st.markdown("**Coverage**")
     radius_km = st.slider("City search radius (km)", 3, 40, 15)
-    max_queries = st.slider("Search variants per city (Google)", 1, 8, 4)
-    max_sites = st.slider("Max websites to scan per run", 20, 2000, 300, step=20)
-    delay = st.slider("Delay between pages on one site (s)", 0.5, 5.0, 1.0, step=0.5)
-    workers = st.slider("Parallel site scans", 1, 12, 6)
+    grid = st.select_slider(
+        "Map tiles per city (more tiles = more businesses found)",
+        options=[1, 2, 3, 4], value=3, format_func=lambda x: f"{x}x{x} = {x * x} tiles",
+    )
+    max_queries = st.slider("Search variants per tile (Google)", 1, 8, 3)
+    st.markdown("**Limits**")
+    max_google = st.number_input(
+        "Max Google requests per run", 10, 5000, 300, step=50,
+        help="Each request costs money after your free monthly allowance. Check current pricing in Google Cloud.",
+    )
+    max_sites = st.slider("Max websites to scan per run", 100, 10000, 3000, step=100)
+    st.markdown("**Speed**")
+    workers = st.slider("Parallel site scans", 1, 24, 16)
+    delay = st.slider("Delay between pages on one site (s)", 0.0, 5.0, 0.5, step=0.5)
     respect_robots = st.checkbox("Respect robots.txt", value=True)
     with st.expander("Legal notes"):
         st.markdown(
@@ -533,14 +578,13 @@ extra = st.text_input("Extra search terms (optional, comma-separated)", placehol
 st.subheader("Where to search")
 selected_countries = st.multiselect("Countries", list(COUNTRIES), default=[])
 
-selected = []  # list of (country, cc, city, lat, lon)
+selected = []  # (country, cc, city, lat, lon)
 for country in selected_countries:
     cc, cities = COUNTRIES[country]
     names = [c[0] for c in cities]
     all_box = st.checkbox(f"Select all {country} cities", key=f"all_{country}")
     chosen = st.multiselect(
-        f"Cities in {country}",
-        names,
+        f"Cities in {country}", names,
         default=names if all_box else names[:1],
         key=f"cities_{country}_{all_box}",
     )
@@ -549,34 +593,91 @@ for country in selected_countries:
             selected.append((country, cc, c[0], c[1], c[2]))
 
 custom = st.text_input(
-    "Or add other places (optional, comma-separated)",
+    "Or add other places (optional)",
     placeholder="Leeds, UK; Girona, Spain",
-    help="Separate places with a semicolon, e.g. 'Leeds, UK; Girona, Spain'.",
+    help="Separate places with a semicolon.",
 )
 custom_places = [p.strip() for p in custom.split(";") if p.strip()]
-
 total_areas = len(selected) + len(custom_places)
 if total_areas:
-    st.caption(f"{total_areas} location(s) selected.")
+    st.caption(
+        f"{total_areas} location(s) selected. Rough Google usage if every query runs fully: "
+        f"up to {total_areas * grid * grid * max_queries * 3} requests (capped by your run limit)."
+    )
 
-if "rows" not in st.session_state:
-    st.session_state["rows"] = []
+c1, c2 = st.columns([1, 1])
+start = c1.button("Start search", type="primary", disabled=not (tag and total_areas))
+if c2.button("Clear results"):
+    S["rows"], S["seen"], S["emails_seen"] = [], set(), set()
+    S["scanned"], S["g_calls"] = 0, 0
 
-start = st.button("Start search", type="primary", disabled=not (tag and total_areas))
+stats_slot = st.empty()
 table_slot = st.empty()
 
 
+def show_stats():
+    stats_slot.info(
+        f"Emails collected: **{len(S['emails_seen'])}** / target {int(target)}  |  "
+        f"Websites scanned this run: **{S['scanned']}**  |  Google requests this run: **{S['g_calls']}**"
+    )
+
+
 def show_table():
-    rows = st.session_state["rows"]
-    if rows:
-        df = pd.DataFrame(rows)
+    if S["rows"]:
+        df = pd.DataFrame(S["rows"])
         table_slot.dataframe(df, use_container_width=True, hide_index=True)
         return df
     return None
 
 
+def run_batch(found, area_name):
+    """De-duplicate, scan the websites in parallel, and store rows. True when finished."""
+    batch = []
+    for b in found:
+        k = biz_key(b)
+        if not k or k in S["seen"]:
+            continue
+        S["seen"].add(k)
+        batch.append(b)
+    batch = batch[: max(max_sites - S["scanned"], 0)]
+    S["scanned"] += len(batch)
+
+    def work(b):
+        emails = set(b["emails"])
+        if b["website"] and not (gmail_only and any(is_gmail(e) for e in emails)):
+            emails |= scan_site(b["website"], delay, respect_robots, gmail_only)
+        return b, emails
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(work, b) for b in batch]
+        for f in as_completed(futures):
+            try:
+                b, emails = f.result()
+            except Exception:  # noqa: BLE001
+                continue
+            gmails = sorted(e for e in emails if is_gmail(e))
+            others = sorted(e for e in emails if not is_gmail(e))
+            wanted = set(gmails) if gmail_only else set(emails)
+            if not wanted or not (wanted - S["emails_seen"]):
+                continue  # nothing found, or same address already collected
+            S["emails_seen"] |= wanted
+            S["rows"].append({
+                "Business": b["name"],
+                "Location": area_name,
+                "Gmail": "; ".join(gmails),
+                "Other emails": "; ".join(others),
+                "Email style": email_type((gmails or others)[0]),
+                "Phone": b["phone"],
+                "Website": b["website"],
+                "Address": b["address"],
+                "Source": b["source"],
+            })
+    show_stats()
+    show_table()
+    return len(S["emails_seen"]) >= target or S["scanned"] >= max_sites
+
+
 if start:
-    st.session_state["rows"] = []
     if use_google and not api_key:
         st.warning("Google Places is enabled but no API key was given; running OpenStreetMap only.")
         use_google = False
@@ -601,75 +702,68 @@ if start:
         st.error("No valid locations.")
         st.stop()
 
+    S["scanned"], S["g_calls"] = 0, 0
     extra_terms = [x.strip() for x in extra.split(",") if x.strip()]
+    counter = {"n": 0}
     progress = st.progress(0.0)
     status = st.empty()
-    seen, scanned = set(), 0
+    finished = False
+    google_errors = 0
+    show_stats()
 
     for i, area in enumerate(areas):
-        if scanned >= max_sites:
-            status.write("Reached the max website limit for this run.")
+        if finished:
             break
-        status.write(f"Location {i + 1}/{len(areas)}: **{area['name']}** - finding businesses...")
-        found = []
+
         if use_osm:
+            status.write(f"**{area['name']}**: OpenStreetMap search...")
             try:
-                found += osm_businesses(tag, area["bbox"])
+                finished = run_batch(osm_businesses(tag, area["bbox"]), area["name"])
             except Exception as e:  # noqa: BLE001
                 st.warning(f"OSM failed for {area['name']}: {e}")
-        if use_google:
-            for q in build_queries(tag, area["cc"], extra_terms, max_queries):
-                try:
-                    found += google_businesses(f"{q} in {area['name']}", api_key)
-                except Exception as e:  # noqa: BLE001
-                    st.warning(f"Google failed for '{q}' in {area['name']}: {e}")
+
+        if use_google and not finished:
+            queries = build_queries(tag, area["cc"], extra_terms, max_queries)
+            area_tiles = tiles(area["bbox"], grid)
+            for t_idx, rect in enumerate(area_tiles):
+                if finished or counter["n"] >= max_google or google_errors >= 3:
                     break
+                for q in queries:
+                    if finished or counter["n"] >= max_google or google_errors >= 3:
+                        break
+                    status.write(
+                        f"**{area['name']}** - tile {t_idx + 1}/{len(area_tiles)} - "
+                        f"searching '{q}' and scanning websites..."
+                    )
+                    try:
+                        found = google_businesses(q, api_key, rect, counter=counter, cap=max_google)
+                        google_errors = 0
+                    except Exception as e:  # noqa: BLE001
+                        google_errors += 1
+                        S["g_calls"] = counter["n"]
+                        st.warning(f"Google failed for '{q}' in {area['name']}: {e}")
+                        continue
+                    S["g_calls"] = counter["n"]
+                    finished = run_batch(found, area["name"])
 
-        batch = []
-        for b in found:
-            k = biz_key(b)
-            if not k or k in seen:
-                continue
-            seen.add(k)
-            batch.append(b)
-        batch = batch[: max_sites - scanned]
-        scanned += len(batch)
-
-        status.write(f"Location {i + 1}/{len(areas)}: **{area['name']}** - scanning {len(batch)} websites...")
-
-        def work(b):
-            emails = set(b["emails"])
-            if b["website"] and not (gmail_only and any(is_gmail(e) for e in emails)):
-                emails |= scan_site(b["website"], delay, respect_robots, gmail_only)
-            return b, emails
-
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(work, b) for b in batch]
-            for f in as_completed(futures):
-                try:
-                    b, emails = f.result()
-                except Exception:  # noqa: BLE001
-                    continue
-                gmails = sorted(e for e in emails if is_gmail(e))
-                others = sorted(e for e in emails if not is_gmail(e))
-                if not emails or (gmail_only and not gmails):
-                    continue
-                st.session_state["rows"].append({
-                    "Business": b["name"],
-                    "Location": area["name"],
-                    "Gmail": "; ".join(gmails),
-                    "Other emails": "; ".join(others),
-                    "Email style": email_type((gmails or others)[0]),
-                    "Phone": b["phone"],
-                    "Website": b["website"],
-                    "Address": b["address"],
-                    "Source": b["source"],
-                })
-        show_table()
         progress.progress((i + 1) / len(areas))
 
-    status.write(f"Done. Scanned {scanned} websites, found {len(st.session_state['rows'])} businesses with emails.")
+    S["g_calls"] = counter["n"]
+    show_stats()
+    n_found = len(S["emails_seen"])
+    if n_found >= target:
+        status.success(f"Target reached: {n_found} emails collected.")
+    elif S["scanned"] >= max_sites:
+        status.warning(f"Stopped at the website limit with {n_found} emails. Raise the limit or add locations.")
+    elif counter["n"] >= max_google:
+        status.warning(f"Stopped at the Google request limit with {n_found} emails. Raise the limit or add locations.")
+    else:
+        status.warning(
+            f"Finished all locations with {n_found} emails (target {int(target)}). "
+            "Add more cities, raise tiles, or untick 'Gmail addresses only' to collect more."
+        )
 
+show_stats()
 df = show_table()
 if df is not None:
     st.download_button(
