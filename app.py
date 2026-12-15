@@ -1,9 +1,10 @@
 """Shop Contact Finder - hybrid (OpenStreetMap + Google Places) business email finder.
 
-Searches for businesses by tag + location, visits their public websites
-(respecting robots.txt) and collects published email addresses, with a
-focus on Gmail addresses.
+Pick countries and cities from dropdowns, enter a search tag, and the app visits
+public business websites (respecting robots.txt) and collects published emails,
+with a focus on Gmail addresses.
 """
+import math
 import re
 import threading
 import time
@@ -19,17 +20,143 @@ from bs4 import BeautifulSoup
 # ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
-UA = "ShopContactFinder/1.0 (+https://github.com/your-name/shop-contact-finder)"
+UA = "ShopContactFinder/1.0 (+https://github.com/Oluwanifemi022/shop-contact-finder)"
 HEADERS = {"User-Agent": UA, "Accept-Language": "en,de;q=0.7,fr;q=0.6,es;q=0.5,*;q=0.3"}
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
 ]
 GMAIL_DOMAINS = {"gmail.com", "googlemail.com"}
 
-CITY_TYPES = {
-    "city", "town", "village", "suburb", "municipality", "borough",
-    "city_district", "quarter", "neighbourhood", "hamlet",
+# Country -> (country code, [(city, lat, lon), ...])
+COUNTRIES = {
+    "United States": ("us", [
+        ("New York", 40.7128, -74.0060), ("Los Angeles", 34.0522, -118.2437),
+        ("Chicago", 41.8781, -87.6298), ("Houston", 29.7604, -95.3698),
+        ("Phoenix", 33.4484, -112.0740), ("Philadelphia", 39.9526, -75.1652),
+        ("San Antonio", 29.4241, -98.4936), ("San Diego", 32.7157, -117.1611),
+        ("Dallas", 32.7767, -96.7970), ("San Jose", 37.3382, -121.8863),
+        ("Austin", 30.2672, -97.7431), ("Jacksonville", 30.3322, -81.6557),
+        ("San Francisco", 37.7749, -122.4194), ("Seattle", 47.6062, -122.3321),
+        ("Denver", 39.7392, -104.9903), ("Boston", 42.3601, -71.0589),
+        ("Atlanta", 33.7490, -84.3880), ("Miami", 25.7617, -80.1918),
+        ("Las Vegas", 36.1699, -115.1398), ("Portland", 45.5152, -122.6784),
+        ("Detroit", 42.3314, -83.0458), ("Minneapolis", 44.9778, -93.2650),
+        ("Washington DC", 38.9072, -77.0369), ("Nashville", 36.1627, -86.7816),
+        ("Charlotte", 35.2271, -80.8431),
+    ]),
+    "United Kingdom": ("gb", [
+        ("London", 51.5074, -0.1278), ("Birmingham", 52.4862, -1.8904),
+        ("Manchester", 53.4808, -2.2426), ("Glasgow", 55.8642, -4.2518),
+        ("Leeds", 53.8008, -1.5491), ("Liverpool", 53.4084, -2.9916),
+        ("Bristol", 51.4545, -2.5879), ("Sheffield", 53.3811, -1.4701),
+        ("Edinburgh", 55.9533, -3.1883), ("Cardiff", 51.4816, -3.1791),
+        ("Newcastle", 54.9783, -1.6178), ("Nottingham", 52.9548, -1.1581),
+        ("Belfast", 54.5973, -5.9301), ("Leicester", 52.6369, -1.1398),
+        ("Southampton", 50.9097, -1.4044),
+    ]),
+    "Germany": ("de", [
+        ("Berlin", 52.5200, 13.4050), ("Hamburg", 53.5511, 9.9937),
+        ("Munich", 48.1351, 11.5820), ("Cologne", 50.9375, 6.9603),
+        ("Frankfurt", 50.1109, 8.6821), ("Stuttgart", 48.7758, 9.1829),
+        ("Düsseldorf", 51.2277, 6.7735), ("Leipzig", 51.3397, 12.3731),
+        ("Dortmund", 51.5136, 7.4653), ("Essen", 51.4556, 7.0116),
+        ("Bremen", 53.0793, 8.8017), ("Dresden", 51.0504, 13.7373),
+        ("Hannover", 52.3759, 9.7320), ("Nuremberg", 49.4521, 11.0767),
+    ]),
+    "France": ("fr", [
+        ("Paris", 48.8566, 2.3522), ("Marseille", 43.2965, 5.3698),
+        ("Lyon", 45.7640, 4.8357), ("Toulouse", 43.6047, 1.4442),
+        ("Nice", 43.7102, 7.2620), ("Nantes", 47.2184, -1.5536),
+        ("Strasbourg", 48.5734, 7.7521), ("Montpellier", 43.6108, 3.8767),
+        ("Bordeaux", 44.8378, -0.5792), ("Lille", 50.6292, 3.0573),
+        ("Rennes", 48.1173, -1.6778),
+    ]),
+    "Spain": ("es", [
+        ("Madrid", 40.4168, -3.7038), ("Barcelona", 41.3874, 2.1686),
+        ("Valencia", 39.4699, -0.3763), ("Seville", 37.3891, -5.9845),
+        ("Zaragoza", 41.6488, -0.8891), ("Málaga", 36.7213, -4.4214),
+        ("Bilbao", 43.2630, -2.9350), ("Palma", 39.5696, 2.6502),
+    ]),
+    "Italy": ("it", [
+        ("Rome", 41.9028, 12.4964), ("Milan", 45.4642, 9.1900),
+        ("Naples", 40.8518, 14.2681), ("Turin", 45.0703, 7.6869),
+        ("Palermo", 38.1157, 13.3615), ("Genoa", 44.4056, 8.9463),
+        ("Bologna", 44.4949, 11.3426), ("Florence", 43.7696, 11.2558),
+        ("Venice", 45.4408, 12.3155), ("Verona", 45.4384, 10.9916),
+    ]),
+    "Netherlands": ("nl", [
+        ("Amsterdam", 52.3676, 4.9041), ("Rotterdam", 51.9244, 4.4777),
+        ("The Hague", 52.0705, 4.3007), ("Utrecht", 52.0907, 5.1214),
+        ("Eindhoven", 51.4416, 5.4697), ("Groningen", 53.2194, 6.5665),
+    ]),
+    "Belgium": ("be", [
+        ("Brussels", 50.8503, 4.3517), ("Antwerp", 51.2194, 4.4025),
+        ("Ghent", 51.0543, 3.7174), ("Liège", 50.6326, 5.5797),
+    ]),
+    "Switzerland": ("ch", [
+        ("Zurich", 47.3769, 8.5417), ("Geneva", 46.2044, 6.1432),
+        ("Basel", 47.5596, 7.5886), ("Bern", 46.9480, 7.4474),
+        ("Lausanne", 46.5197, 6.6323),
+    ]),
+    "Austria": ("at", [
+        ("Vienna", 48.2082, 16.3738), ("Graz", 47.0707, 15.4395),
+        ("Linz", 48.3069, 14.2858), ("Salzburg", 47.8095, 13.0550),
+        ("Innsbruck", 47.2692, 11.4041),
+    ]),
+    "Ireland": ("ie", [
+        ("Dublin", 53.3498, -6.2603), ("Cork", 51.8985, -8.4756),
+        ("Galway", 53.2707, -9.0568), ("Limerick", 52.6638, -8.6267),
+    ]),
+    "Portugal": ("pt", [
+        ("Lisbon", 38.7223, -9.1393), ("Porto", 41.1579, -8.6291),
+        ("Braga", 41.5454, -8.4265), ("Coimbra", 40.2033, -8.4103),
+    ]),
+    "Poland": ("pl", [
+        ("Warsaw", 52.2297, 21.0122), ("Kraków", 50.0647, 19.9450),
+        ("Łódź", 51.7592, 19.4560), ("Wrocław", 51.1079, 17.0385),
+        ("Poznań", 52.4064, 16.9252), ("Gdańsk", 54.3520, 18.6466),
+    ]),
+    "Sweden": ("se", [
+        ("Stockholm", 59.3293, 18.0686), ("Gothenburg", 57.7089, 11.9746),
+        ("Malmö", 55.6050, 13.0038), ("Uppsala", 59.8586, 17.6389),
+    ]),
+    "Denmark": ("dk", [
+        ("Copenhagen", 55.6761, 12.5683), ("Aarhus", 56.1629, 10.2039),
+        ("Odense", 55.4038, 10.4024),
+    ]),
+    "Norway": ("no", [
+        ("Oslo", 59.9139, 10.7522), ("Bergen", 60.3913, 5.3221),
+        ("Trondheim", 63.4305, 10.3951),
+    ]),
+    "Canada": ("ca", [
+        ("Toronto", 43.6532, -79.3832), ("Montreal", 45.5017, -73.5673),
+        ("Vancouver", 49.2827, -123.1207), ("Calgary", 51.0447, -114.0719),
+        ("Edmonton", 53.5461, -113.4938), ("Ottawa", 45.4215, -75.6972),
+        ("Winnipeg", 49.8951, -97.1384), ("Quebec City", 46.8139, -71.2080),
+    ]),
+    "Australia": ("au", [
+        ("Sydney", -33.8688, 151.2093), ("Melbourne", -37.8136, 144.9631),
+        ("Brisbane", -27.4698, 153.0251), ("Perth", -31.9505, 115.8605),
+        ("Adelaide", -34.9285, 138.6007), ("Canberra", -35.2809, 149.1300),
+        ("Gold Coast", -28.0167, 153.4000),
+    ]),
+    "Japan": ("jp", [
+        ("Tokyo", 35.6762, 139.6503), ("Osaka", 34.6937, 135.5023),
+        ("Nagoya", 35.1815, 136.9066), ("Yokohama", 35.4437, 139.6380),
+        ("Fukuoka", 33.5904, 130.4017), ("Sapporo", 43.0618, 141.3545),
+    ]),
+    "Brazil": ("br", [
+        ("São Paulo", -23.5505, -46.6333), ("Rio de Janeiro", -22.9068, -43.1729),
+        ("Brasília", -15.7975, -47.8919), ("Belo Horizonte", -19.9167, -43.9345),
+        ("Curitiba", -25.4284, -49.2733), ("Porto Alegre", -30.0346, -51.2177),
+    ]),
+    "Mexico": ("mx", [
+        ("Mexico City", 19.4326, -99.1332), ("Guadalajara", 20.6597, -103.3496),
+        ("Monterrey", 25.6866, -100.3161), ("Puebla", 19.0414, -98.2063),
+        ("Tijuana", 32.5149, -117.0382),
+    ]),
 }
 
 # Extra search words per language, added to your tag (e.g. "3D printing Händler")
@@ -43,8 +170,7 @@ LANG_WORDS = {
 }
 CC_TO_LANG = {
     "de": "de", "at": "de", "ch": "de", "fr": "fr", "be": "fr", "es": "es",
-    "mx": "es", "ar": "es", "co": "es", "cl": "es", "it": "it", "nl": "nl",
-    "pt": "pt", "br": "pt",
+    "mx": "es", "it": "it", "nl": "nl", "pt": "pt", "br": "pt",
 }
 STOP_WORDS = {
     "shop", "shops", "store", "stores", "service", "services", "supplier",
@@ -69,6 +195,10 @@ GENERIC_LOCALS = {
     "mail", "enquiries", "enquiry", "service", "shop", "kontakt", "contacto",
     "contato", "bonjour", "team", "orders", "booking", "post",
 }
+CITY_TYPES = {
+    "city", "town", "village", "suburb", "municipality", "borough",
+    "city_district", "quarter", "neighbourhood", "hamlet",
+}
 
 _robots_cache = {}
 _robots_lock = threading.Lock()
@@ -77,6 +207,13 @@ _robots_lock = threading.Lock()
 # ----------------------------------------------------------------------------
 # Location handling
 # ----------------------------------------------------------------------------
+def bbox_km(lat, lon, km):
+    """Bounding box (south, north, west, east) of ~km radius around a point."""
+    dlat = km / 111.0
+    dlon = km / (111.0 * max(math.cos(math.radians(lat)), 0.2))
+    return (lat - dlat, lat + dlat, lon - dlon, lon + dlon)
+
+
 def geocode(query):
     r = requests.get(
         "https://nominatim.openstreetmap.org/search",
@@ -89,66 +226,36 @@ def geocode(query):
     return data[0] if data else None
 
 
-def overpass(query):
-    last = None
-    for url in OVERPASS_URLS:
-        try:
-            r = requests.post(url, data={"data": query}, headers=HEADERS, timeout=120)
-            if r.status_code == 200:
-                return r.json()
-            last = f"HTTP {r.status_code}"
-        except requests.RequestException as e:
-            last = str(e)
-        time.sleep(2)
-    raise RuntimeError(f"Overpass failed: {last}")
-
-
-def bbox_around(lat, lon, dlat=0.12, dlon=0.18):
-    return (lat - dlat, lat + dlat, lon - dlon, lon + dlon)  # south, north, west, east
-
-
-def expand_areas(location, max_cities):
-    """Turn a place name into a list of areas (cities) to search."""
-    loc = geocode(location)
+def custom_area(place, km):
+    """Look up a custom city/place typed by the user."""
+    loc = geocode(place)
     if not loc:
-        return [], None
+        return None
     cc = (loc.get("address") or {}).get("country_code", "")
-    s, n, w, e = (float(x) for x in loc["boundingbox"])  # S, N, W, E
-    ptype = loc.get("type", "")
+    return {"name": place, "bbox": bbox_km(float(loc["lat"]), float(loc["lon"]), km), "cc": cc}
 
-    # A single city/town: search just its bounding box
-    if ptype in CITY_TYPES:
-        return [{"name": location, "bbox": (s, n, w, e)}], cc
 
-    # A region/state/country: find its biggest cities
-    if loc.get("osm_type") == "relation":
-        aid = 3600000000 + int(loc["osm_id"])
-        q = (
-            f"[out:json][timeout:90];area(id:{aid})->.a;"
-            f'node["place"~"^(city|town)$"](area.a);out tags center 800;'
-        )
-        try:
-            els = overpass(q).get("elements", [])
-        except RuntimeError:
-            els = []
-
-        def pop(el):
+def overpass(query, retries=2):
+    last = "unknown error"
+    for attempt in range(retries):
+        for url in OVERPASS_URLS:
             try:
-                return int(re.sub(r"\D", "", el.get("tags", {}).get("population", "0")) or 0)
-            except ValueError:
-                return 0
-
-        els = sorted(els, key=pop, reverse=True)[:max_cities]
-        areas = []
-        for el in els:
-            nm = el.get("tags", {}).get("name")
-            if nm and "lat" in el:
-                areas.append({"name": f"{nm}, {location}", "bbox": bbox_around(el["lat"], el["lon"])})
-        if areas:
-            return areas, cc
-
-    # Fallback: use the bounding box as-is
-    return [{"name": location, "bbox": (s, n, w, e)}], cc
+                r = requests.post(url, data={"data": query}, headers=HEADERS, timeout=150)
+                if r.status_code == 200:
+                    try:
+                        data = r.json()
+                    except ValueError:
+                        last = "server busy or query timed out"
+                        continue
+                    if data.get("remark") and not data.get("elements"):
+                        last = data["remark"][:120]
+                        continue
+                    return data
+                last = f"HTTP {r.status_code}"
+            except requests.RequestException as e:
+                last = str(e)[:120]
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"Overpass failed: {last}")
 
 
 # ----------------------------------------------------------------------------
@@ -380,6 +487,13 @@ def biz_key(b):
     return dom or (b["name"].lower() + b["address"].lower())
 
 
+def get_secret(name):
+    try:
+        return st.secrets.get(name, "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 # ----------------------------------------------------------------------------
 # UI
 # ----------------------------------------------------------------------------
@@ -393,11 +507,11 @@ with st.sidebar:
     use_google = st.checkbox("Use Google Places (needs API key)", value=True)
     api_key = ""
     if use_google:
-        api_key = st.secrets.get("GOOGLE_API_KEY", "") if hasattr(st, "secrets") else ""
+        api_key = get_secret("GOOGLE_API_KEY")
         if not api_key:
             api_key = st.text_input("Google API key", type="password")
     gmail_only = st.checkbox("Gmail addresses only", value=True)
-    max_cities = st.slider("Max cities (for countries/regions)", 1, 100, 10)
+    radius_km = st.slider("City search radius (km)", 3, 40, 15)
     max_queries = st.slider("Search variants per city (Google)", 1, 8, 4)
     max_sites = st.slider("Max websites to scan per run", 20, 2000, 300, step=20)
     delay = st.slider("Delay between pages on one site (s)", 0.5, 5.0, 1.0, step=0.5)
@@ -414,14 +528,41 @@ with st.sidebar:
         )
 
 tag = st.text_input("Search tag", placeholder="3D printing shop")
-location = st.text_input("Location (city, state or country)", placeholder="Germany, Texas, Manchester...")
 extra = st.text_input("Extra search terms (optional, comma-separated)", placeholder="3D-Druck Service, impression 3D")
+
+st.subheader("Where to search")
+selected_countries = st.multiselect("Countries", list(COUNTRIES), default=[])
+
+selected = []  # list of (country, cc, city, lat, lon)
+for country in selected_countries:
+    cc, cities = COUNTRIES[country]
+    names = [c[0] for c in cities]
+    all_box = st.checkbox(f"Select all {country} cities", key=f"all_{country}")
+    chosen = st.multiselect(
+        f"Cities in {country}",
+        names,
+        default=names if all_box else names[:1],
+        key=f"cities_{country}_{all_box}",
+    )
+    for c in cities:
+        if c[0] in chosen:
+            selected.append((country, cc, c[0], c[1], c[2]))
+
+custom = st.text_input(
+    "Or add other places (optional, comma-separated)",
+    placeholder="Leeds, UK; Girona, Spain",
+    help="Separate places with a semicolon, e.g. 'Leeds, UK; Girona, Spain'.",
+)
+custom_places = [p.strip() for p in custom.split(";") if p.strip()]
+
+total_areas = len(selected) + len(custom_places)
+if total_areas:
+    st.caption(f"{total_areas} location(s) selected.")
 
 if "rows" not in st.session_state:
     st.session_state["rows"] = []
 
-start = st.button("Start search", type="primary", disabled=not (tag and location))
-
+start = st.button("Start search", type="primary", disabled=not (tag and total_areas))
 table_slot = st.empty()
 
 
@@ -443,20 +584,24 @@ if start:
         st.error("Enable at least one data source.")
         st.stop()
 
-    with st.spinner("Resolving location..."):
+    areas = []
+    for country, cc, city, lat, lon in selected:
+        areas.append({"name": f"{city}, {country}", "bbox": bbox_km(lat, lon, radius_km), "cc": cc})
+    for place in custom_places:
         try:
-            areas, cc = expand_areas(location, max_cities)
+            a = custom_area(place, radius_km)
         except Exception as e:  # noqa: BLE001
-            st.error(f"Could not resolve location: {e}")
-            st.stop()
+            st.warning(f"Could not look up '{place}': {e}")
+            continue
+        if a:
+            areas.append(a)
+        else:
+            st.warning(f"Place not found: {place}")
     if not areas:
-        st.error("Location not found.")
+        st.error("No valid locations.")
         st.stop()
 
-    st.info(f"Searching {len(areas)} area(s): " + ", ".join(a["name"].split(",")[0] for a in areas[:15]) + (" ..." if len(areas) > 15 else ""))
     extra_terms = [x.strip() for x in extra.split(",") if x.strip()]
-    queries = build_queries(tag, cc, extra_terms, max_queries)
-
     progress = st.progress(0.0)
     status = st.empty()
     seen, scanned = set(), 0
@@ -465,7 +610,7 @@ if start:
         if scanned >= max_sites:
             status.write("Reached the max website limit for this run.")
             break
-        status.write(f"Area {i + 1}/{len(areas)}: **{area['name']}** - finding businesses...")
+        status.write(f"Location {i + 1}/{len(areas)}: **{area['name']}** - finding businesses...")
         found = []
         if use_osm:
             try:
@@ -473,15 +618,13 @@ if start:
             except Exception as e:  # noqa: BLE001
                 st.warning(f"OSM failed for {area['name']}: {e}")
         if use_google:
-            city_label = area["name"]
-            for q in queries:
+            for q in build_queries(tag, area["cc"], extra_terms, max_queries):
                 try:
-                    found += google_businesses(f"{q} in {city_label}", api_key)
+                    found += google_businesses(f"{q} in {area['name']}", api_key)
                 except Exception as e:  # noqa: BLE001
-                    st.warning(f"Google failed for '{q}' in {city_label}: {e}")
+                    st.warning(f"Google failed for '{q}' in {area['name']}: {e}")
                     break
 
-        # de-duplicate, merging emails
         batch = []
         for b in found:
             k = biz_key(b)
@@ -492,7 +635,7 @@ if start:
         batch = batch[: max_sites - scanned]
         scanned += len(batch)
 
-        status.write(f"Area {i + 1}/{len(areas)}: **{area['name']}** - scanning {len(batch)} websites...")
+        status.write(f"Location {i + 1}/{len(areas)}: **{area['name']}** - scanning {len(batch)} websites...")
 
         def work(b):
             emails = set(b["emails"])
@@ -509,13 +652,11 @@ if start:
                     continue
                 gmails = sorted(e for e in emails if is_gmail(e))
                 others = sorted(e for e in emails if not is_gmail(e))
-                if gmail_only and not gmails:
-                    continue
-                if not emails:
+                if not emails or (gmail_only and not gmails):
                     continue
                 st.session_state["rows"].append({
                     "Business": b["name"],
-                    "Area": area["name"].split(",")[0],
+                    "Location": area["name"],
                     "Gmail": "; ".join(gmails),
                     "Other emails": "; ".join(others),
                     "Email style": email_type((gmails or others)[0]),
